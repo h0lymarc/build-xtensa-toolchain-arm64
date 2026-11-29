@@ -539,15 +539,27 @@ jobs:
                 *) echo "::error::$n needs non-system library $l"; rc=1 ;; esac
             done
           done
-          # tools that read the ISA description must be able to dlopen it
+          # Tools that read the ISA description must have the dynconfig loader.
+          # Decided by the loader's own error strings (no pipes: grep -q + pipefail
+          # gives SIGPIPE false negatives on big symbol lists):
+          #   "... is defined but could not be loaded"  -> loader compiled in
+          #   "... is defined but plugin support is disabled" -> loader compiled out
+          check_dyn() {  # name file
+            local syms="$WORK/syms-$1.txt"
+            "$NDK_BIN/llvm-nm" -D --undefined-only "$2" > "$syms" || true
+            if grep -aq "plugin support is disabled" "$2"; then
+              echo "::error::$1: dynconfig loader compiled OUT (plugin support disabled)"; rc=1
+            elif grep -aq "is defined but could not be loaded" "$2" && grep -qw dlopen "$syms"; then
+              echo "$1: dynconfig loader OK (imports dlopen)"
+            else
+              echo "::error::$1: dynconfig loader not found"; rc=1
+            fi
+          }
           for n in cc1 cc1plus; do
-            f="$(ls "$FINAL"/libexec/gcc/xtensa-esp-elf/*/$n)"
-            "$NDK_BIN/llvm-nm" -D --undefined-only "$f" | grep -qw dlopen \
-              && echo "$n: dlopen OK" || { echo "::error::$n does not use dlopen (dynconfig disabled)"; rc=1; }
+            check_dyn "$n" "$(ls "$FINAL"/libexec/gcc/xtensa-esp-elf/*/$n)"
           done
           for n in as ld objdump; do
-            "$NDK_BIN/llvm-nm" -D --undefined-only "$FINAL/bin/xtensa-esp-elf-$n" | grep -qw dlopen \
-              && echo "$n: dlopen OK" || { echo "::error::$n does not use dlopen (dynconfig disabled)"; rc=1; }
+            check_dyn "$n" "$FINAL/bin/xtensa-esp-elf-$n"
           done
           exit "$rc"
 
@@ -676,6 +688,7 @@ jobs:
           pattern: esp-xtensa-*
           path: dist
           merge-multiple: true
+
       - name: Create Release
         env:
           GH_TOKEN: ${{ github.token }}
