@@ -402,6 +402,7 @@ jobs:
               --with-stage1-ldflags=*|--with-boot-ldflags=*|--with-system-zlib) continue ;;
               --with-zstd|--with-zstd=*|--with-as=*|--with-ld=*) continue ;;
               --enable-plugin|--disable-plugin|--enable-shared|--enable-host-shared) continue ;;
+              --enable-host-pie|--disable-host-pie) continue ;;
               --enable-bootstrap|--disable-bootstrap|--disable-nls|--enable-nls) continue ;;
               --disable-win32-utf8-manifest) continue ;;
               */builds/*) continue ;;
@@ -418,6 +419,7 @@ jobs:
             --prefix="$WORK/out/xt" \
             --exec-prefix="$WORK/out/xt" \
             --enable-plugin --disable-shared --disable-nls \
+            --enable-host-pie \
             --without-isl --without-zstd \
             --with-gmp="$WORK/host-libs" \
             --with-mpfr="$WORK/host-libs" \
@@ -528,7 +530,9 @@ jobs:
             n="$(basename "$f")"
             interp="$("$NDK_BIN/llvm-readelf" -lW "$f" | sed -n 's/.*interpreter: \(.*\)\]/\1/p')"
             needed="$("$NDK_BIN/llvm-readelf" -dW "$f" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | tr '\n' ' ')"
-            echo "$n: interp=$interp needed=$needed"
+            etype="$("$NDK_BIN/llvm-readelf" -hW "$f" | awk '/Type:/{print $2}')"
+            echo "$n: type=$etype interp=$interp needed=$needed"
+            [ "$etype" = DYN ] || { echo "::error::$n is not PIE (type $etype)"; rc=1; }
             case "$interp" in /system/bin/linker*) ;; *) echo "::error::$n: unexpected interpreter '$interp'"; rc=1 ;; esac
             for l in $needed; do
               case "$l" in libc.so|libm.so|libdl.so|libz.so|liblog.so) ;;
