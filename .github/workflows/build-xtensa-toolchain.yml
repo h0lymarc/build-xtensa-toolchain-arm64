@@ -1,0 +1,683 @@
+name: Build Android ESP32 Xtensa toolchain (esp-xtensa)
+
+# Builds ONLY the host-side executables (gcc driver, cc1, cc1plus, collect2,
+# as, ld, ar, objcopy, ...) for Android, from Espressif's gcc / binutils-gdb
+# forks, plus the per-chip "dynconfig" libraries (xtensa_esp32.so, ...).
+# Everything target-side (newlib, libgcc, libstdc++, headers, multilibs) is
+# taken unchanged from Espressif's official x86_64 tarball.
+#
+# How this differs from the RISC-V workflow:
+#   * Since esp-13 there is ONE xtensa-esp-elf gcc/binutils for all chips. The
+#     chip's ISA description is loaded at run time with dlopen() from
+#     lib/xtensa_<chip>.so, selected by XTENSA_GNU_CONFIG and -mdynconfig=.
+#     The official xtensa-esp32-elf-* binaries are small wrappers that set both.
+#   * A static Bionic executable cannot dlopen(), so the tools here are
+#     dynamically linked PIEs. They depend only on Android system libraries
+#     (libc / libm / libdl, maybe libz); libc++ is linked in statically.
+#   * gcc is built with --enable-plugin and binutils with --enable-plugins,
+#     otherwise the dynconfig loader is compiled out.
+#   * t-esp-multilib is patched so -mdynconfig=libxtensa_<chip>.so (the name
+#     the file has in jniLibs) selects the same multilib as
+#     -mdynconfig=xtensa_<chip>.so.
+#
+# Using the jniLibs build from an app (nativeLibraryDir = NLD):
+#   XTENSA_GNU_CONFIG="$NLD/"        (directory, WITH trailing slash)
+#   $NLD/libxt-gcc.so -mdynconfig=libxtensa_esp32.so ...   (or esp32s2 / esp32s3)
+# The driver passes --dynconfig=libxtensa_esp32.so to as / ld, so they load
+# the same file. When calling as / ld directly, set XTENSA_GNU_CONFIG to the
+# full path of libxtensa_<chip>.so instead.
+#
+# esp-xtensa for arduino-esp32 3.3.x = crosstool-NG release esp-14.2.0_20260121
+# (binutils tag esp-2.43.1_20260121, found automatically from the date).
+
+on:
+  workflow_dispatch:
+    inputs:
+      api_level:
+        description: "Android API level"
+        default: "28"
+        required: true
+      toolchain_release:
+        description: "Espressif crosstool-NG release tag"
+        default: "esp-14.2.0_20260121"
+        required: true
+      gcc_ref:
+        description: "espressif/gcc tag, branch or commit (empty = same as release tag)"
+        default: ""
+        required: false
+      binutils_ref:
+        description: "espressif/binutils-gdb tag, branch or commit (empty = auto-detect)"
+        default: ""
+        required: false
+      overlays_ref:
+        description: "espressif/xtensa-overlays ref"
+        default: "master"
+        required: false
+      dynconfig_ref:
+        description: "espressif/xtensa-dynconfig ref"
+        default: "master"
+        required: false
+  push:
+    tags:
+      - "esp-xtensa-v*"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash   # bash -eo pipefail
+
+env:
+  GMP_VERSION: "6.3.0"
+  MPFR_VERSION: "4.2.2"
+  MPC_VERSION: "1.3.1"
+  NDK_VERSION: "29.0.14206865"
+  TARGET: "xtensa-esp-elf"
+  CHIPS: "esp32 esp32s2 esp32s3"          # chips with multilibs + wrappers
+  DYNCONFIGS: "esp32 esp32s2 esp32s3 esp8266"
+
+jobs:
+  build-android:
+    name: Build Android (${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            host: aarch64-linux-android
+            gmp_flags: ""
+
+    steps:
+      - name: Free disk space & pick workdir
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                      /usr/local/share/chromium || true
+          docker image prune -af || true
+
+          if [ -d /mnt ] && [ "$(df -Pm /mnt | awk 'NR==2{print $4}')" -gt 30000 ]; then
+            WORK="/mnt/esp-work"
+          else
+            WORK="$RUNNER_TEMP/esp-work"
+          fi
+          sudo mkdir -p "$WORK"
+          sudo chown -R "$USER:$USER" "$WORK"
+          mkdir -p "$WORK/logs"
+          echo "WORK=$WORK" >> "$GITHUB_ENV"
+          echo "LOGS=$WORK/logs" >> "$GITHUB_ENV"
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bison flex texinfo gawk m4 \
+            curl xz-utils bzip2 zstd file zip git rsync python3
+
+      - name: Install NDK ${{ env.NDK_VERSION }}
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then
+            SDKM="$(ls "$SDK"/cmdline-tools/*/bin/sdkmanager | head -1)"
+          fi
+          "$SDKM" --install "ndk;${NDK_VERSION}" < <(yes)
+          test -d "$SDK/ndk/${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$SDK/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Prepare linker shim (64-byte TLS alignment + 16 KB pages)
+        run: |
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          API="${{ inputs.api_level || '28' }}"
+          echo '__thread char esp_tls_pad[1] __attribute__((used, aligned(64)));' > "$WORK/tls64.c"
+          "$NDK_BIN/${{ matrix.host }}${API}-clang" -c -O2 "$WORK/tls64.c" -o "$WORK/tls64.o"
+          # dynamic PIE (dlopen needs it); -ldl explicitly for the dynconfig loader
+          echo "EXTRA_LD=$WORK/tls64.o -Wl,-z,max-page-size=16384 -ldl" >> "$GITHUB_ENV"
+          "$NDK_BIN/clang" --version | head -1
+
+      - name: Download official x86_64 Espressif toolchain (target files + reference)
+        run: |
+          exec > >(tee -a "$LOGS/official.log") 2>&1
+          REL="${{ inputs.toolchain_release || 'esp-14.2.0_20260121' }}"
+          VER="${REL#esp-}"
+          URL="https://github.com/espressif/crosstool-NG/releases/download/${REL}/xtensa-esp-elf-${VER}-x86_64-linux-gnu.tar.gz"
+          echo "Downloading $URL"
+          curl -fL --retry 5 --retry-all-errors -o "$WORK/official.tar.gz" "$URL"
+          sha256sum "$WORK/official.tar.gz"
+          mkdir -p "$WORK/official"
+          tar -xzf "$WORK/official.tar.gz" -C "$WORK/official"
+          rm -f "$WORK/official.tar.gz"
+
+          GCCBIN="$(find "$WORK/official" -maxdepth 4 -type f -name xtensa-esp-elf-gcc | head -1)"
+          test -n "$GCCBIN"
+          NATIVE="$(dirname "$(dirname "$GCCBIN")")"
+          GCCVER="$("$NATIVE/bin/xtensa-esp-elf-gcc" -dumpversion)"
+          echo "NATIVE=$NATIVE"   >> "$GITHUB_ENV"
+          echo "REL=$REL"         >> "$GITHUB_ENV"
+          echo "GCCVER=$GCCVER"   >> "$GITHUB_ENV"
+          echo "official toolchain root: $NATIVE (gcc $GCCVER)"
+          ls "$NATIVE/lib"
+          for c in $CHIPS; do
+            echo "--- $c multilibs:"; "$NATIVE/bin/xtensa-$c-elf-gcc" -print-multi-lib
+          done
+          du -sh "$NATIVE"
+
+      - name: Discover sources and configure options
+        run: |
+          exec > >(tee -a "$LOGS/discover.log") 2>&1
+          export PATH="$NATIVE/bin:$PATH"
+
+          { xtensa-esp-elf-gcc -v 2>&1 || true; } | tee "$WORK/gcc-v.txt"
+          xtensa-esp-elf-as --version | head -2
+
+          CFG="$(ls "$NATIVE"/bin/*ct-ng.config 2>/dev/null | head -1 || true)"
+          echo "crosstool-NG config in tarball: ${CFG:-<none>}"
+          if [ -n "$CFG" ]; then
+            grep -nE '^CT_(GCC|BINUTILS)_(DEVEL|SRC)|_DEVEL_(URL|BRANCH|REVISION)|EXTRA_CONFIG' "$CFG" || true
+          fi
+
+          pick_ref() {
+            local key="$1" override="$2" fallback="$3" v="" k
+            if [ -n "$override" ]; then echo "$override"; return 0; fi
+            if [ -n "$CFG" ]; then
+              for k in REVISION BRANCH; do
+                v="$(grep -hE "^CT_${key}_DEVEL_${k}=" "$CFG" | head -1 | sed -E 's/^[^=]*=//; s/^"//; s/"$//' || true)"
+                [ -n "$v" ] && break
+              done
+            fi
+            echo "${v:-$fallback}"
+          }
+
+          GCC_REF="$(pick_ref GCC "${{ inputs.gcc_ref }}" "$REL")"
+          BINUTILS_REF="$(pick_ref BINUTILS "${{ inputs.binutils_ref }}" "")"
+
+          if [ -z "$BINUTILS_REF" ]; then
+            DATE="${REL##*_}"
+            echo "No binutils ref in the config; looking for an espressif/binutils-gdb tag dated $DATE"
+            BINUTILS_REF="$(git ls-remote --tags https://github.com/espressif/binutils-gdb.git "refs/tags/esp-2.*_${DATE}" \
+              | sed -E 's#.*refs/tags/##; s#\^\{\}$##' | sort -uV | tail -1 || true)"
+          fi
+
+          echo "gcc ref:      $GCC_REF"
+          echo "binutils ref: ${BINUTILS_REF:-<not found>}"
+          if [ -z "$BINUTILS_REF" ]; then
+            git ls-remote --tags https://github.com/espressif/binutils-gdb.git 'refs/tags/esp-2.*' \
+              | sed -E 's#.*refs/tags/##' | sort -uV | tail -20 || true
+            echo "::error::Could not detect the binutils-gdb ref. Rerun with the binutils_ref input."
+            exit 1
+          fi
+
+          echo "CFG=$CFG"                   >> "$GITHUB_ENV"
+          echo "GCC_REF=$GCC_REF"           >> "$GITHUB_ENV"
+          echo "BINUTILS_REF=$BINUTILS_REF" >> "$GITHUB_ENV"
+
+      - name: Fetch sources
+        run: |
+          exec > >(tee -a "$LOGS/sources.log") 2>&1
+          mkdir -p "$WORK/src" "$WORK/build" "$WORK/host-libs" "$WORK/out"
+          cd "$WORK/src"
+
+          fetch_ref() {  # url ref dir
+            if git clone --depth 1 --branch "$2" "$1" "$3"; then return 0; fi
+            rm -rf "$3"
+            git init -q "$3"
+            git -C "$3" remote add origin "$1"
+            git -C "$3" fetch --depth 1 origin "$2"
+            git -C "$3" checkout -q FETCH_HEAD
+          }
+
+          fetch_ref https://github.com/espressif/gcc.git              "$GCC_REF"       gcc
+          fetch_ref https://github.com/espressif/binutils-gdb.git     "$BINUTILS_REF"  binutils-gdb
+          fetch_ref https://github.com/espressif/xtensa-overlays.git  "${{ inputs.overlays_ref || 'master' }}"  xtensa-overlays
+          fetch_ref https://github.com/espressif/xtensa-dynconfig.git "${{ inputs.dynconfig_ref || 'master' }}" xtensa-dynconfig
+          for d in gcc binutils-gdb xtensa-overlays xtensa-dynconfig; do
+            echo "$d: $(git -C "$d" rev-parse HEAD)"
+          done
+
+          curl -fL --retry 5 --retry-all-errors -O "https://ftpmirror.gnu.org/gnu/gmp/gmp-${GMP_VERSION}.tar.xz"
+          curl -fL --retry 5 --retry-all-errors -O "https://ftpmirror.gnu.org/gnu/mpfr/mpfr-${MPFR_VERSION}.tar.xz"
+          curl -fL --retry 5 --retry-all-errors -O "https://ftpmirror.gnu.org/gnu/mpc/mpc-${MPC_VERSION}.tar.gz"
+          for f in gmp-*.tar.* mpfr-*.tar.* mpc-*.tar.*; do tar -xf "$f"; done
+          rm -f *.tar.*
+          ls
+
+      - name: Patch gcc multilib matches for jniLibs names
+        run: |
+          T="$WORK/src/gcc/gcc/config/xtensa/t-esp-multilib"
+          test -f "$T"
+          {
+            echo ""
+            echo "# Android: -mdynconfig=libxtensa_<chip>.so picks the same multilib"
+            for c in $CHIPS; do
+              echo "MULTILIB_MATCHES += mdynconfig?xtensa_${c}.so=mdynconfig?libxtensa_${c}.so"
+            done
+          } >> "$T"
+          cat "$T" | sed -n '/^MULTILIB/p'
+
+      - name: Build dynconfig libraries (per-chip Xtensa ISA config)
+        run: |
+          exec > >(tee -a "$LOGS/dynconfig-${{ matrix.abi }}.log") 2>&1
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          API="${{ inputs.api_level || '28' }}"
+          CC="$NDK_BIN/${{ matrix.host }}${API}-clang"
+          mkdir -p "$WORK/dynconfig"
+          cd "$WORK/src/xtensa-dynconfig"
+          for c in $DYNCONFIGS; do
+            if [ ! -d "$WORK/src/xtensa-overlays/xtensa_$c" ]; then
+              echo "::warning::no overlay for $c, skipping"; continue
+            fi
+            # CFLAGS through the environment: the Makefile appends -fPIC and includes with +=
+            CFLAGS="-O2 -Wl,-z,max-page-size=16384" \
+              make CC="$CC" CONF_DIR="$WORK/src/xtensa-overlays" "xtensa_$c.so"
+            "$NDK_BIN/llvm-strip" --strip-unneeded "xtensa_$c.so"
+            cp "xtensa_$c.so" "$WORK/dynconfig/"
+          done
+          ls -l "$WORK/dynconfig"
+          "$NDK_BIN/llvm-nm" -D --defined-only "$WORK/dynconfig/xtensa_esp32.so" | grep -w plugin_is_GPL_compatible
+
+      - name: Cross-compile static GMP, MPFR, MPC
+        run: |
+          exec > >(tee -a "$LOGS/gmp-mpfr-mpc-${{ matrix.abi }}.log") 2>&1
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          API="${{ inputs.api_level || '28' }}"
+          HOST="${{ matrix.host }}"
+          BUILD="$(gcc -dumpmachine)"
+
+          export CC="$NDK_BIN/${HOST}${API}-clang"
+          export AR="$NDK_BIN/llvm-ar"
+          export RANLIB="$NDK_BIN/llvm-ranlib"
+          export NM="$NDK_BIN/llvm-nm"
+          export STRIP="$NDK_BIN/llvm-strip"
+          export CFLAGS="-O2 -std=gnu17 -fPIC"
+
+          mkdir -p "$WORK/build/gmp" && cd "$WORK/build/gmp"
+          "$WORK/src/gmp-${GMP_VERSION}/configure" \
+            --build="$BUILD" --host="$HOST" --prefix="$WORK/host-libs" \
+            --disable-shared --enable-static ${{ matrix.gmp_flags }}
+          make -j"$(nproc)" && make install
+
+          mkdir -p "$WORK/build/mpfr" && cd "$WORK/build/mpfr"
+          "$WORK/src/mpfr-${MPFR_VERSION}/configure" \
+            --build="$BUILD" --host="$HOST" --prefix="$WORK/host-libs" \
+            --with-gmp="$WORK/host-libs" --disable-shared --enable-static
+          make -j"$(nproc)" && make install
+
+          mkdir -p "$WORK/build/mpc" && cd "$WORK/build/mpc"
+          "$WORK/src/mpc-${MPC_VERSION}/configure" \
+            --build="$BUILD" --host="$HOST" --prefix="$WORK/host-libs" \
+            --with-gmp="$WORK/host-libs" --with-mpfr="$WORK/host-libs" \
+            --disable-shared --enable-static
+          make -j"$(nproc)" && make install
+
+          rm -rf "$WORK/build/gmp" "$WORK/build/mpfr" "$WORK/build/mpc"
+
+      - name: Cross-compile xtensa-esp-elf binutils (plugins on, for dynconfig)
+        run: |
+          exec > >(tee -a "$LOGS/binutils-${{ matrix.abi }}.log") 2>&1
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          API="${{ inputs.api_level || '28' }}"
+          HOST="${{ matrix.host }}"
+          BUILD="$(gcc -dumpmachine)"
+
+          export ac_cv_func_posix_spawn=no ac_cv_func_posix_spawnp=no ac_cv_func_qsort_r=no
+
+          BU_EXTRA=()
+          if [ -n "$CFG" ]; then
+            raw="$(grep -hE '^CT_BINUTILS_EXTRA_CONFIG_ARRAY=' "$CFG" | sed -E 's/^[^=]*=//; s/^"//; s/"$//' || true)"
+            for a in $raw; do
+              case "$a" in
+                --with-sysroot*|--with-build-sysroot*|*/builds/*) ;;
+                --enable-*|--disable-*|--with-*|--without-*) BU_EXTRA+=("$a") ;;
+              esac
+            done
+          fi
+          echo "binutils extra options from crosstool-NG: ${BU_EXTRA[*]:-<none>}"
+
+          mkdir -p "$WORK/build/binutils" && cd "$WORK/build/binutils"
+          "$WORK/src/binutils-gdb/configure" \
+            --build="$BUILD" --host="$HOST" --target="$TARGET" \
+            --prefix="$WORK/out/xt" \
+            "${BU_EXTRA[@]}" \
+            --disable-shared --enable-static --enable-plugins \
+            --disable-nls --disable-werror --disable-gdb --disable-sim \
+            --disable-gold --disable-gprofng --without-zstd \
+            CC_FOR_BUILD=gcc CXX_FOR_BUILD=g++ \
+            CFLAGS_FOR_BUILD="-O2" CXXFLAGS_FOR_BUILD="-O2" LDFLAGS_FOR_BUILD="" \
+            CC="$NDK_BIN/${HOST}${API}-clang" \
+            CXX="$NDK_BIN/${HOST}${API}-clang++" \
+            AR="$NDK_BIN/llvm-ar" RANLIB="$NDK_BIN/llvm-ranlib" \
+            NM="$NDK_BIN/llvm-nm" STRIP="$NDK_BIN/llvm-strip" \
+            OBJDUMP="$NDK_BIN/llvm-objdump" \
+            CFLAGS="-O2" CXXFLAGS="-O2" LDFLAGS="-static-libstdc++ $EXTRA_LD"
+          make -j"$(nproc)" configure-host
+
+          # The dynconfig loader in bfd is compiled only with plugin support.
+          grep -nE '^supports_plugins = ' bfd/Makefile
+          if ! grep -qE '^supports_plugins = 1' bfd/Makefile; then
+            echo "::error::binutils configured without plugin support; xtensa dynconfig would be disabled"
+            exit 1
+          fi
+
+          if [ -f libctf/config.h ]; then
+            sed -i -E 's|^#define HAVE_QSORT_R 1|/* & disabled */|' libctf/config.h
+          fi
+          if [ -f libiberty/config.h ]; then
+            sed -i -E 's|^#define HAVE_POSIX_SPAWNP? 1|/* & disabled */|' libiberty/config.h
+          fi
+
+          make -j"$(nproc)" || make -j1
+          make install
+          rm -rf "$WORK/build/binutils"
+
+      - name: Cross-compile xtensa-esp-elf gcc (host tools only, plugins on)
+        run: |
+          exec > >(tee -a "$LOGS/gcc-${{ matrix.abi }}.log") 2>&1
+          export PATH="$NATIVE/bin:$PATH"
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          API="${{ inputs.api_level || '28' }}"
+          HOST="${{ matrix.host }}"
+          BUILD="$(gcc -dumpmachine)"
+
+          export ac_cv_func_posix_spawn=no ac_cv_func_posix_spawnp=no ac_cv_func_qsort_r=no
+
+          conf="$(sed -n 's/^Configured with: //p' "$WORK/gcc-v.txt" | head -1)"
+          test -n "$conf"
+          mapfile -t ARGS < <(printf '%s\n' "$conf" | xargs -n1)
+          KEEP=()
+          for a in "${ARGS[@]:1}"; do
+            case "$a" in
+              --build=*|--host=*|--target=*|--prefix=*|--exec-prefix=*|--exec_prefix=*) continue ;;
+              --bindir=*|--sbindir=*|--libexecdir=*|--sysconfdir=*|--sharedstatedir=*) continue ;;
+              --localstatedir=*|--runstatedir=*|--libdir=*|--includedir=*|--oldincludedir=*) continue ;;
+              --datarootdir=*|--datadir=*|--infodir=*|--localedir=*|--mandir=*) continue ;;
+              --docdir=*|--htmldir=*|--dvidir=*|--pdfdir=*|--psdir=*) continue ;;
+              --with-gmp=*|--with-mpfr=*|--with-mpc=*|--with-isl=*) continue ;;
+              --with-sysroot=*|--with-build-sysroot=*|--with-local-prefix=*) continue ;;
+              --with-libexpat-prefix=*|--with-libiconv-prefix=*|--with-host-libstdcxx=*) continue ;;
+              --with-gxx-include-dir=*|--with-gxx-libcxx-include-dir=*) continue ;;
+              --with-native-system-header-dir=*|--with-build-time-tools=*|--with-toolexeclibdir=*) continue ;;
+              --with-stage1-ldflags=*|--with-boot-ldflags=*|--with-system-zlib) continue ;;
+              --with-zstd|--with-zstd=*|--with-as=*|--with-ld=*) continue ;;
+              --enable-plugin|--disable-plugin|--enable-shared|--enable-host-shared) continue ;;
+              --enable-bootstrap|--disable-bootstrap|--disable-nls|--enable-nls) continue ;;
+              --disable-win32-utf8-manifest) continue ;;
+              */builds/*) continue ;;
+            esac
+            KEEP+=("$a")
+          done
+          echo "kept official configure options:"
+          printf '  %s\n' "${KEEP[@]}"
+
+          mkdir -p "$WORK/build/gcc" && cd "$WORK/build/gcc"
+          "$WORK/src/gcc/configure" \
+            --build="$BUILD" --host="$HOST" --target="$TARGET" \
+            "${KEEP[@]}" \
+            --prefix="$WORK/out/xt" \
+            --exec-prefix="$WORK/out/xt" \
+            --enable-plugin --disable-shared --disable-nls \
+            --without-isl --without-zstd \
+            --with-gmp="$WORK/host-libs" \
+            --with-mpfr="$WORK/host-libs" \
+            --with-mpc="$WORK/host-libs" \
+            CC_FOR_BUILD=gcc CXX_FOR_BUILD=g++ \
+            CFLAGS_FOR_BUILD="-O2" CXXFLAGS_FOR_BUILD="-O2" LDFLAGS_FOR_BUILD="" \
+            CC="$NDK_BIN/${HOST}${API}-clang" \
+            CXX="$NDK_BIN/${HOST}${API}-clang++" \
+            AR="$NDK_BIN/llvm-ar" RANLIB="$NDK_BIN/llvm-ranlib" \
+            NM="$NDK_BIN/llvm-nm" STRIP="$NDK_BIN/llvm-strip" \
+            OBJDUMP="$NDK_BIN/llvm-objdump" \
+            CFLAGS="-O2" CXXFLAGS="-O2" LDFLAGS="-static-libstdc++ $EXTRA_LD" \
+            AR_FOR_TARGET=xtensa-esp-elf-ar AS_FOR_TARGET=xtensa-esp-elf-as \
+            LD_FOR_TARGET=xtensa-esp-elf-ld NM_FOR_TARGET=xtensa-esp-elf-nm \
+            RANLIB_FOR_TARGET=xtensa-esp-elf-ranlib STRIP_FOR_TARGET=xtensa-esp-elf-strip \
+            OBJDUMP_FOR_TARGET=xtensa-esp-elf-objdump \
+            CC_FOR_TARGET=xtensa-esp-elf-gcc CXX_FOR_TARGET=xtensa-esp-elf-g++
+
+          make configure-libiberty configure-gcc
+          if [ -f libiberty/config.h ]; then
+            sed -i -E 's|^#define HAVE_POSIX_SPAWNP? 1|/* & disabled */|' libiberty/config.h
+          fi
+
+          # cc1's dynconfig loader is compiled only when ENABLE_PLUGIN is defined.
+          # gcc's plugin probe can give up when cross-compiling the host; force it.
+          if grep -q '^#define ENABLE_PLUGIN 1' gcc/auto-host.h; then
+            echo "ENABLE_PLUGIN detected by configure"
+          else
+            echo "::warning::configure disabled plugin support; forcing ENABLE_PLUGIN for dynconfig"
+            echo '#define ENABLE_PLUGIN 1' >> gcc/auto-host.h
+          fi
+
+          make -j"$(nproc)" all-gcc || make -j1 all-gcc
+          make install-gcc
+          rm -rf "$WORK/build/gcc"
+
+      - name: Merge Android tools with official target files, slim & strip
+        run: |
+          exec > >(tee -a "$LOGS/merge-${{ matrix.abi }}.log") 2>&1
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          OUT="$WORK/out/xt"
+          FINAL="$WORK/final/xtensa-esp-elf"
+          rm -rf "$WORK/final"; mkdir -p "$FINAL"
+
+          # 1) target-side data from the official tarball (no x86_64 executables)
+          rsync -a \
+            --exclude='/bin/' --exclude='/libexec/' --exclude='/share/' \
+            --exclude='/xtensa-esp-elf/bin/' \
+            --exclude='/lib/gcc/xtensa-esp-elf/*/plugin/' \
+            --exclude='/lib/gcc/xtensa-esp-elf/*/install-tools/' \
+            "$NATIVE/" "$FINAL/"
+          # drop x86_64 dynconfig .so / host libs / bfd plugins directly in lib/
+          if [ -d "$FINAL/lib" ]; then
+            find "$FINAL/lib" -maxdepth 1 \( -type f -o -type l \) -delete
+            rm -rf "$FINAL/lib/bfd-plugins"
+          fi
+
+          # 2) Android executables + Android dynconfig libraries
+          mkdir -p "$FINAL/bin" "$FINAL/libexec" "$FINAL/xtensa-esp-elf/bin" "$FINAL/lib"
+          cp -a "$OUT/bin/." "$FINAL/bin/"
+          cp -a "$OUT/libexec/gcc" "$FINAL/libexec/"
+          [ -d "$OUT/xtensa-esp-elf/bin" ] && cp -a "$OUT/xtensa-esp-elf/bin/." "$FINAL/xtensa-esp-elf/bin/"
+          cp -a "$WORK/dynconfig/." "$FINAL/lib/"
+          rm -rf "$FINAL"/libexec/gcc/xtensa-esp-elf/*/plugin \
+                 "$FINAL"/libexec/gcc/xtensa-esp-elf/*/install-tools
+
+          # 3) strip
+          find "$FINAL/bin" "$FINAL/xtensa-esp-elf/bin" "$FINAL/libexec" \
+            -type f -executable -exec "$NDK_BIN/llvm-strip" --strip-unneeded {} + 2>/dev/null || true
+
+          # 4) xtensa-<chip>-elf-* wrappers, like the official ones (shell instead of Rust)
+          cd "$FINAL/bin"
+          for c in $CHIPS; do
+            for t in xtensa-esp-elf-*; do
+              [ -f "$t" ] || continue
+              tool="${t#xtensa-esp-elf-}"
+              w="xtensa-$c-elf-$tool"
+              case "$tool" in
+                gcc|g++|c++|cc|cpp|gcc-[0-9]*) flag="-mdynconfig=xtensa_$c.so" ;;
+                *) flag="" ;;
+              esac
+              {
+                echo '#!/system/bin/sh'
+                echo 'd="$(cd "$(dirname "$0")" && pwd)"'
+                echo "export XTENSA_GNU_CONFIG=\"\$d/../lib/xtensa_$c.so\""
+                echo "exec \"\$d/$t\" $flag \"\$@\""
+              } > "$w"
+              chmod 755 "$w"
+            done
+          done
+          cd - >/dev/null
+
+          echo "files: $(find "$FINAL" -type f | wc -l)"; du -sh "$FINAL"
+          echo "--- top level sizes"; du -sh "$FINAL"/* | sort -h
+          ls -l "$FINAL/lib"
+          file "$FINAL/bin/xtensa-esp-elf-gcc" "$FINAL/bin/xtensa-esp-elf-ld" \
+               "$FINAL"/libexec/gcc/xtensa-esp-elf/*/cc1plus "$FINAL/lib/xtensa_esp32.so"
+
+      - name: Check binaries (dynamic, system libs only, dynconfig loader present)
+        run: |
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          FINAL="$WORK/final/xtensa-esp-elf"
+          rc=0
+          for f in "$FINAL/bin/xtensa-esp-elf-gcc" "$FINAL/bin/xtensa-esp-elf-as" \
+                   "$FINAL/bin/xtensa-esp-elf-ld" "$FINAL/bin/xtensa-esp-elf-objdump" \
+                   "$FINAL"/libexec/gcc/xtensa-esp-elf/*/cc1 \
+                   "$FINAL"/libexec/gcc/xtensa-esp-elf/*/cc1plus; do
+            n="$(basename "$f")"
+            interp="$("$NDK_BIN/llvm-readelf" -lW "$f" | sed -n 's/.*interpreter: \(.*\)\]/\1/p')"
+            needed="$("$NDK_BIN/llvm-readelf" -dW "$f" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | tr '\n' ' ')"
+            echo "$n: interp=$interp needed=$needed"
+            case "$interp" in /system/bin/linker*) ;; *) echo "::error::$n: unexpected interpreter '$interp'"; rc=1 ;; esac
+            for l in $needed; do
+              case "$l" in libc.so|libm.so|libdl.so|libz.so|liblog.so) ;;
+                *) echo "::error::$n needs non-system library $l"; rc=1 ;; esac
+            done
+          done
+          # tools that read the ISA description must be able to dlopen it
+          for n in cc1 cc1plus; do
+            f="$(ls "$FINAL"/libexec/gcc/xtensa-esp-elf/*/$n)"
+            "$NDK_BIN/llvm-nm" -D --undefined-only "$f" | grep -qw dlopen \
+              && echo "$n: dlopen OK" || { echo "::error::$n does not use dlopen (dynconfig disabled)"; rc=1; }
+          done
+          for n in as ld objdump; do
+            "$NDK_BIN/llvm-nm" -D --undefined-only "$FINAL/bin/xtensa-esp-elf-$n" | grep -qw dlopen \
+              && echo "$n: dlopen OK" || { echo "::error::$n does not use dlopen (dynconfig disabled)"; rc=1; }
+          done
+          exit "$rc"
+
+      - name: Package (full toolchain, jniLibs, sysroot)
+        run: |
+          exec > >(tee -a "$LOGS/package-${{ matrix.abi }}.log") 2>&1
+          FINAL="$WORK/final/xtensa-esp-elf"
+          ABI="${{ matrix.abi }}"
+
+          # 1) full toolchain (links dereferenced)
+          tar -h --hard-dereference -cf - -C "$WORK/final" xtensa-esp-elf \
+            | xz -T0 -6 > "$WORK/esp-xtensa-${GCCVER}-android-${ABI}.tar.xz"
+
+          # 2) executables + dynconfig as lib*.so for app/src/main/jniLibs/<abi>/
+          PKG="$WORK/pkg/jniLibs/$ABI"; mkdir -p "$PKG"
+          pick() { for c in "$@"; do [ -f "$c" ] && { echo "$c"; return 0; }; done; \
+                   echo "::error::none of these exist: $*" >&2; return 1; }
+          put()  { cp -L "$(pick "${@:2}")" "$PKG/$1" && chmod 755 "$PKG/$1"; }
+          opt()  { if pick "${@:2}" >/dev/null 2>&1; then put "$@"; else echo "optional, missing: $1"; fi; }
+          B="$FINAL/bin/xtensa-esp-elf"
+
+          put libxt-gcc.so     "$B-gcc"
+          put libxt-gxx.so     "$B-g++"
+          put libxt-ar.so      "$B-ar"
+          put libxt-ranlib.so  "$B-ranlib"
+          put libxt-objcopy.so "$B-objcopy"
+          put libxt-size.so    "$B-size"
+          put libxt-nm.so      "$B-nm"
+          opt libxt-objdump.so "$B-objdump"
+          opt libxt-strip.so   "$B-strip"
+          put libxt-as.so      "$B-as" "$FINAL/xtensa-esp-elf/bin/as"
+          put libxt-ld.so      "$B-ld" "$FINAL/xtensa-esp-elf/bin/ld.bfd" "$FINAL/xtensa-esp-elf/bin/ld"
+          put libxt-cc1.so      $FINAL/libexec/gcc/xtensa-esp-elf/*/cc1
+          put libxt-cc1plus.so  $FINAL/libexec/gcc/xtensa-esp-elf/*/cc1plus
+          put libxt-collect2.so $FINAL/libexec/gcc/xtensa-esp-elf/*/collect2
+          opt libxt-lto1.so        $FINAL/libexec/gcc/xtensa-esp-elf/*/lto1
+          opt libxt-lto-wrapper.so $FINAL/libexec/gcc/xtensa-esp-elf/*/lto-wrapper
+          # dynconfig: load with XTENSA_GNU_CONFIG=<nativeLibraryDir>/ -mdynconfig=libxtensa_<chip>.so
+          for c in $DYNCONFIGS; do
+            opt "libxtensa_$c.so" "$WORK/dynconfig/xtensa_$c.so"
+          done
+
+          ls -lh "$PKG"
+          tar -cJf "$WORK/esp-xtensa-${GCCVER}-jnilibs-${ABI}.tar.xz" -C "$WORK/pkg" jniLibs
+
+          # 3) data-only sysroot (headers, libc, libstdc++, libgcc, multilibs) - same for all ABIs
+          if [ "$ABI" = "arm64-v8a" ]; then
+            SYS="$WORK/sysroot"; rm -rf "$SYS"; mkdir -p "$SYS"
+            rsync -a --exclude='/bin/' --exclude='/libexec/' --exclude='/xtensa-esp-elf/bin/' \
+              --exclude='/lib/xtensa_*.so' "$FINAL/" "$SYS/"
+            (cd "$SYS" && zip -qr "$WORK/esp-xtensa-${GCCVER}-sysroot.zip" .)
+          fi
+          ls -lh "$WORK"/*.tar.xz "$WORK"/*.zip 2>/dev/null || true
+
+      - name: Upload full toolchain artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.WORK }}/esp-xtensa-*-android-${{ matrix.abi }}.tar.xz
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload jniLibs artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.WORK }}/esp-xtensa-*-jnilibs-${{ matrix.abi }}.tar.xz
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload sysroot artifact
+        if: matrix.abi == 'arm64-v8a'
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.WORK }}/esp-xtensa-*-sysroot.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: Verify Play Store compatibility (alignment)
+        run: |
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ABI="${{ matrix.abi }}"
+          rc=0
+          for f in "$WORK/pkg/jniLibs/$ABI"/*.so; do
+            "$NDK_BIN/llvm-readelf" -lW "$f" | gawk -v f="$(basename "$f")" -v abi="$ABI" '
+              $1=="LOAD" && abi!="armeabi-v7a" && strtonum($NF) < 16384 {
+                printf "::error::%s LOAD align %s < 0x4000 (16 KB)\n", f, $NF; bad=1 }
+              $1=="TLS" && abi=="arm64-v8a" && strtonum($NF) < 64 {
+                printf "::error::%s TLS align %s < 0x40 (Bionic arm64)\n", f, $NF; bad=1 }
+              END { exit bad }' || rc=1
+          done
+          [ "$rc" = 0 ] && echo "All jniLibs binaries pass the alignment checks."
+          exit "$rc"
+
+      - name: Collect errors
+        if: failure()
+        run: |
+          set +o pipefail
+          {
+            echo "## First errors (${{ matrix.abi }})"
+            echo '```'
+            grep -rhE -B2 -A6 -m3 "error:|fatal error|undefined reference|\*\*\* \[|::error::" "$LOGS" | head -80
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY" || true
+          (cd "$WORK/build" 2>/dev/null && find . -name config.log -print0 | tar --null -T - -czf "$LOGS/config-logs.tgz") || true
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-esp-xtensa-${{ matrix.abi }}
+          path: ${{ env.WORK }}/logs
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  release:
+    name: Publish GitHub Release
+    needs: build-android
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download built toolchains
+        uses: actions/download-artifact@v8
+        with:
+          pattern: esp-xtensa-*
+          path: dist
+          merge-multiple: true
+
+      - name: Create Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -lh dist
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "esp-xtensa ${GITHUB_REF_NAME} (Android)" \
+            --generate-notes
